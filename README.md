@@ -10,11 +10,11 @@
 
 | 文件 | 适用系统 | 下载 |
 |---|---|---|
-| `BellSystem_x64.exe` | Windows 10 / 11（64 位） | [下载](../../releases/latest/download/BellSystem_x64.exe) |
-| `BellSystem_Win7_x86.exe` | Windows 7（32/64 位通用） | [下载](../../releases/latest/download/BellSystem_Win7_x86.exe) |
+| `BellSystem_x64.exe` | Windows 10 / 11（64 位） | [下载](https://github.com/lisylva-lee/bell-system/releases/download/latest/BellSystem_x64.exe) |
+| `BellSystem_Win7_x86.exe` | Windows 7（32/64 位通用） | [下载](https://github.com/lisylva-lee/bell-system/releases/download/latest/BellSystem_Win7_x86.exe) |
 
-> 上面的链接指向滚动发布 [`latest`](../../releases/tag/latest)，每次 push 到 `main` 都会自动重新编译并覆盖；
-> 带版本号的发布（如 [`v2.3`](../../releases/tag/v2.3)）则固定不变，适合长期留存。
+> 上面的链接指向滚动发布 [`latest`](https://github.com/lisylva-lee/bell-system/releases/tag/latest)，每次 push 到 `main` 都会自动重新编译并覆盖；
+> 带版本号的发布（如 [`v2.4.0`](https://github.com/lisylva-lee/bell-system/releases/tag/v2.4.0)）则固定不变，适合长期留存。
 > 全部发布页：<https://github.com/lisylva-lee/bell-system/releases>
 
 ## 项目结构
