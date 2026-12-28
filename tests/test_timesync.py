@@ -54,6 +54,18 @@ def test_summarize_empty():
     assert timesync.summarize([]) is None
 
 
+def test_browser_offset_direction():
+    """回归：服务器慢 10 秒时，新偏移必须把应用时钟往前调（旧实现符号写反，越校越慢）"""
+    # 服务器系统时间 100000，当前偏移 0，设备时间 110000 → 应设置 +10000
+    assert timesync.browser_new_offset_ms(110000, 100000, 0) == 10000.0
+    # 已经偏移过 -10000（更慢）：应用时钟 90000，设备 110000 → 新偏移 = -10000 + 20000 = +10000
+    assert timesync.browser_new_offset_ms(110000, 90000, -10000) == 10000.0
+    # 设备比服务器慢 5 秒 → 应把应用时钟往回拨 -5000
+    assert timesync.browser_new_offset_ms(95000, 100000, 0) == -5000.0
+    # 已经校准到位：delta=0 → 偏移保持不变
+    assert timesync.browser_new_offset_ms(100000, 100000, 1234) == 1234.0
+
+
 def test_level_thresholds():
     assert timesync.level(0) == "ok"
     assert timesync.level(59_000) == "ok"

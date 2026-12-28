@@ -20,6 +20,20 @@ def compute_offset_ms(t0_ms, t1_ms, t2_ms):
     return float(t1_ms) - (float(t0_ms) + float(t2_ms)) / 2.0
 
 
+def browser_new_offset_ms(client_mid_ms, app_ms, current_offset_ms):
+    """浏览器端校准换算：应设置的「绝对偏移」（毫秒）。
+
+    client_mid_ms : 设备时钟在 t0/t2 的中点（UTC epoch ms）
+    app_ms        : 服务器返回的应用时钟（= 系统时间 + 当前偏移）
+    current_offset_ms : 服务器当前偏移
+    delta = client_mid - app_ms（正 = 服务器慢，需要往前调）
+    new_offset = current_offset + delta = client_mid - 服务器系统时间
+
+    注意方向：旧实现用 (server - client) 直接当偏移，服务器慢时反而把时间调得更慢。
+    """
+    return float(current_offset_ms) + (float(client_mid_ms) - float(app_ms))
+
+
 def _median(values):
     vals = sorted(float(v) for v in values)
     n = len(vals)

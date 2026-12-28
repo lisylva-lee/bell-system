@@ -285,7 +285,10 @@ function renderNext(){
 }
 
 // ---------- V2.4 校时 ----------
-var TIME = {offset_ms: 0, samples: 0, rtt_ms: 0, err_ms: 0, source: 'browser', server_ms: 0};
+// delta_ms     : 剩余偏差 = 设备时间 - 服务器应用时间（正 = 服务器慢，需要往前调）
+// new_offset_ms: 应用后应设置的绝对偏移（= 当前偏移 + delta_ms）
+var TIME = {delta_ms: 0, new_offset_ms: 0, cur_offset_ms: 0, samples: 0,
+            rtt_ms: 0, err_ms: 0, source: 'browser', app_ms: 0, system_ms: 0};
 
 function fmtSec(ms){ return (ms / 1000).toFixed(3); }
 
@@ -296,11 +299,28 @@ function fmtLocal(ms){
          p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
+function loadTimeMeta(){
+  api('/api/time/status').then(function(j){
+    var t = j.time || {};
+    TIME.cur_offset_ms = t.offset_ms || 0;
+    $('tLast').textContent = t.last_sync ? (t.last_sync + ' · ' + (t.source || '')) : '--';
+    if (t.drift && t.drift.sec_per_day !== undefined) {
+      var d = t.drift.sec_per_day;
+      var txt = (d >= 0 ? '+' : '') + d.toFixed(3) + ' 秒/天';
+      if (t.days_until_warn) txt += ' · 约 ' + Math.round(t.days_until_warn) + ' 天后需再校准';
+      $('tDrift').textContent = txt;
+    } else {
+      $('tDrift').textContent = '--';
+    }
+  }).catch(function(){});
+}
+
 function openTimeSync(){
   $('timeModal').classList.add('show');
   $('tManual').value = '';
   $('tHint').textContent = '';
   $('tSystem').checked = false;
+  loadTimeMeta();
   resampleTime();
 }
 function closeTimeModal(){ $('timeModal').classList.remove('show'); }
@@ -310,7 +330,14 @@ function probeOnce(){
   return api('/api/time/probe', {method:'POST', body: JSON.stringify({client_ms: t0})})
     .then(function(j){
       var t2 = Date.now();
-      return {offset_ms: j.server_ms - (t0 + t2) / 2, rtt_ms: t2 - t0, server_ms: j.server_ms};
+      var mid = (t0 + t2) / 2;
+      return {
+        delta_ms: mid - j.app_ms,      // 正 = 服务器慢
+        rtt_ms: t2 - t0,
+        app_ms: j.app_ms,
+        system_ms: j.system_ms,
+        offset_ms: j.offset_ms
+      };
     });
 }
 
@@ -324,28 +351,33 @@ function resampleTime(){
   step(0).then(function(list){
     var sorted = list.slice().sort(function(a,b){ return a.rtt_ms - b.rtt_ms; });
     var kept = sorted.length > 3 ? sorted.slice(0, sorted.length - 2) : sorted;
-    var offs = kept.map(function(x){ return x.offset_ms; }).sort(function(a,b){ return a - b; });
+    var deltas = kept.map(function(x){ return x.delta_ms; }).sort(function(a,b){ return a - b; });
     var rtts = kept.map(function(x){ return x.rtt_ms; }).sort(function(a,b){ return a - b; });
-    var mid = Math.floor(offs.length / 2);
-    var off = offs.length % 2 ? offs[mid] : (offs[mid-1] + offs[mid]) / 2;
-    TIME.offset_ms = off;
+    var mid = Math.floor(deltas.length / 2);
+    var delta = deltas.length % 2 ? deltas[mid] : (deltas[mid-1] + deltas[mid]) / 2;
+    var last = list[list.length - 1];
+    TIME.delta_ms = delta;
+    TIME.cur_offset_ms = last.offset_ms;
+    TIME.new_offset_ms = last.offset_ms + delta;
     TIME.samples = list.length;
     TIME.rtt_ms = rtts[mid];
-    TIME.err_ms = Math.max(0.5, (offs[offs.length-1] - offs[0]) / 2, rtts[0] / 2);
+    TIME.err_ms = Math.max(0.5, (deltas[deltas.length-1] - deltas[0]) / 2, rtts[0] / 2);
     TIME.source = 'browser';
-    TIME.server_ms = list[list.length-1].server_ms;
+    TIME.app_ms = last.app_ms;
+    TIME.system_ms = last.system_ms;
     renderTime();
   }).catch(function(e){ $('tHint').textContent = '采样失败：' + e.message; });
 }
 
 function renderTime(){
-  var off = TIME.offset_ms;
-  $('tServer').textContent = fmtLocal(TIME.server_ms || (Date.now() + off));
+  var delta = TIME.delta_ms;
+  var a = Math.abs(delta);
+  $('tServer').textContent = fmtLocal(TIME.app_ms || Date.now());
   $('tClient').textContent = fmtLocal(Date.now());
   var d = $('tDiff');
-  d.textContent = (off >= 0 ? '+' : '') + fmtSec(off) + ' 秒（服务器' +
-                  (off >= 0 ? '快' : '慢') + ' ' + Math.abs(off / 1000).toFixed(2) + ' 秒）';
-  d.className = 'tdiff' + (Math.abs(off) >= 300000 ? ' danger' : (Math.abs(off) >= 60000 ? ' warn' : ''));
+  d.textContent = (delta >= 0 ? '+' : '-') + fmtSec(a) + ' 秒（服务器' +
+                  (delta >= 0 ? '慢' : '快') + ' ' + (a / 1000).toFixed(2) + ' 秒）';
+  d.className = 'tdiff' + (a >= 300000 ? ' danger' : (a >= 60000 ? ' warn' : ''));
   $('tSample').textContent = TIME.samples + ' 次采样 · RTT ' + TIME.rtt_ms.toFixed(1) +
                              ' ms · 估计误差 ±' + TIME.err_ms.toFixed(1) + ' ms';
   $('tHint').textContent = (TIME.source === 'ntp' ? '来源：NTP' :
@@ -356,11 +388,14 @@ function ntpCheck(){
   $('tHint').textContent = '正在查询 NTP…';
   api('/api/time/ntp', {method:'POST', body:'{}'}).then(function(j){
     var n = j.ntp;
-    TIME.offset_ms = n.offset_ms; TIME.source = 'ntp';
+    var cur = TIME.cur_offset_ms || 0;
+    TIME.new_offset_ms = n.offset_ms;           // NTP 给出的是绝对偏移（NTP - 系统时间）
+    TIME.delta_ms = n.offset_ms - cur;
+    TIME.source = 'ntp';
     TIME.rtt_ms = n.rtt_ms; TIME.err_ms = n.rtt_ms / 2; TIME.samples = 1;
-    TIME.server_ms = Date.now() + n.offset_ms;
+    TIME.app_ms = Date.now() + TIME.delta_ms;
     renderTime();
-    $('tHint').textContent = 'NTP ' + n.server + '：偏差 ' + fmtSec(n.offset_ms) +
+    $('tHint').textContent = 'NTP ' + n.server + '：偏差 ' + fmtSec(TIME.delta_ms) +
                              ' 秒，RTT ' + n.rtt_ms.toFixed(1) + ' ms（stratum ' + n.stratum + '）';
   }).catch(function(e){ $('tHint').textContent = e.message; });
 }
@@ -371,9 +406,10 @@ function applyManual(){
   var target = new Date(v).getTime();
   if (isNaN(target)) { toast('时间格式不对'); return; }
   api('/api/time/probe', {method:'POST', body:'{}'}).then(function(j){
-    TIME.offset_ms = target - j.server_ms;
+    TIME.new_offset_ms = target - j.system_ms;   // 绝对偏移 = 目标时间 - 系统时间
+    TIME.delta_ms = target - j.app_ms;
     TIME.source = 'manual'; TIME.samples = 1; TIME.rtt_ms = 0; TIME.err_ms = 0;
-    TIME.server_ms = j.server_ms;
+    TIME.app_ms = j.app_ms; TIME.system_ms = j.system_ms; TIME.cur_offset_ms = j.offset_ms;
     renderTime();
     $('tHint').textContent = '已按手动时间算出偏差，点「应用校准」生效';
   });
@@ -382,17 +418,17 @@ function applyManual(){
 function applyTime(){
   if (!TIME.samples) { toast('请先采样'); return; }
   var useSystem = $('tSystem').checked;
-  if (Math.abs(TIME.offset_ms) >= 300000 &&
+  if (Math.abs(TIME.delta_ms) >= 300000 &&
       !confirm('偏差超过 5 分钟，确定要校准吗？请先确认你的设备时间是否正确。')) return;
   var body = {
-    offset_ms: TIME.offset_ms, source: TIME.source,
+    offset_ms: TIME.new_offset_ms, source: TIME.source,
     apply: useSystem ? 'system' : 'app',
     rtt_ms: TIME.rtt_ms, samples: TIME.samples, est_err_ms: TIME.err_ms,
     confirm: true
   };
   api('/api/time/sync', {method:'POST', body: JSON.stringify(body)})
     .then(function(j){
-      toast('已校准 ' + fmtSec(TIME.offset_ms) + ' 秒' + (useSystem ? '（含系统时间）' : '（仅影响打铃）'));
+      toast('已校准 ' + fmtSec(TIME.delta_ms) + ' 秒' + (useSystem ? '（含系统时间）' : '（仅影响打铃）'));
       closeTimeModal();
       pollStatus();
     }).catch(function(e){ $('tHint').textContent = e.message; });

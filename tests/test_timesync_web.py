@@ -172,6 +172,31 @@ def test_time_endpoints_require_token_and_json():
         s.close()
 
 
+def test_calibrating_slow_server_moves_clock_forward():
+    """端到端符号回归：服务器慢 10 秒时，用设备时间校准后应用时钟应≈设备时间（不是更慢）"""
+    s = Server("")
+    try:
+        clock.set_offset_ms(-10000, "manual")          # 模拟"服务器慢了 10 秒"
+        skew = 10000                                   # 设备时间比服务器系统时间快 10 秒
+        t0 = int(time.time() * 1000) + skew
+        st, p = s.call("POST", "/api/time/probe", json.dumps({"client_ms": t0}))
+        assert st == 200, (st, p)
+        t2 = int(time.time() * 1000) + skew
+        # 应用时钟 = 系统 - 10s；设备 = 系统 + 10s → 剩余偏差 delta ≈ 20s
+        delta = (t0 + t2) / 2.0 - p["app_ms"]          # 正 = 服务器慢
+        new_off = p["offset_ms"] + delta               # -10000 + 20000 = +10000
+        assert abs(delta - 20000) < 800, delta
+        assert abs(new_off - 10000) < 800, new_off     # 旧实现会是 -10000 左右
+        st, r = s.call("POST", "/api/time/sync", json.dumps({
+            "offset_ms": new_off, "source": "browser", "apply": "app"}))
+        assert st == 200, (st, r)
+        app_now = clock.now_ms()
+        assert abs(app_now - (int(time.time() * 1000) + skew)) < 800, (app_now, skew)
+    finally:
+        clock.reset(persist=False)
+        s.close()
+
+
 def test_history_endpoint():
     s = Server("")
     try:
