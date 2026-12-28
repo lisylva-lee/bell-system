@@ -48,7 +48,7 @@ def test_fresh_db_reaches_schema_v3():
     d = _tmp()
     try:
         db = Database(d / "bell.db")
-        assert db.schema_version() == Database.SCHEMA_VERSION == 3
+        assert db.schema_version() == Database.SCHEMA_VERSION == 4
         names = {r[0] for r in db.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"schedules", "profiles", "logs", "calendar_days"} <= names
@@ -77,7 +77,7 @@ def test_legacy_v20_db_upgrades_without_data_loss():
         raw.close()
 
         db = Database(d / "bell.db")
-        assert db.schema_version() == 3
+        assert db.schema_version() == 4
         rows = db.get_schedules(db.get_active_profile_id())
         assert len(rows) == 1
         assert rows[0]["name"] == "旧任务" and rows[0]["week_days"] == "0,1,2,3,4"

@@ -4,6 +4,7 @@ import logging
 
 from . import __version__
 from . import single_instance
+from . import clock
 from .paths import DB_PATH
 from .logsetup import setup_logging
 from .settings import load_settings
@@ -18,6 +19,13 @@ def main():
     logger = setup_logging()
     logger.info("=" * 50)
     logger.info("🔔 智能打铃系统启动 (v%s)", __version__)
+
+    try:
+        clock.reload()          # V2.4: 从设置载入上次的校时偏移
+        if clock.get_offset_ms():
+            logger.info("已载入校时偏移 %+d ms（来源 %s）", clock.get_offset_ms(), clock.get_source())
+    except Exception as e:
+        logger.warning("载入校时偏移失败: %s", e)
 
     # V2.3.1: 单实例保护 —— 双开会让两个调度线程各打一次铃（实机测试已复现）
     if not single_instance.acquire():

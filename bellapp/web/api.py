@@ -15,6 +15,8 @@ from pathlib import Path
 
 from .ui import INDEX_HTML
 from .. import __version__
+from .. import clock, timesync, ntp, power
+from ..settings import load_settings
 
 logger = logging.getLogger("BellSystem.Web")
 
@@ -42,6 +44,12 @@ AUTH_FAIL_WINDOW = 60              # 令牌失败计数窗口（秒）
 
 AUTH_FAIL_MAX = 5                  # 窗口内允许的失败次数
 
+
+# V2.4 校时接口限速（每 IP 每分钟 10 次）
+TIME_SYNC_WINDOW = 60
+TIME_SYNC_MAX = 10
+_time_rl_lock = threading.Lock()
+_time_rl_map = {}
 
 _auth_fail_lock = threading.Lock()
 
@@ -337,7 +345,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         db = self.ctx["db"]
         scheduler = self.ctx["scheduler"]
         player = self.ctx["player"]
-        now = datetime.datetime.now()
+        now = clock.now()
         next_dt, next_name = scheduler.get_next_info()
         next_info = None
         if next_dt:
@@ -364,7 +372,112 @@ class ApiHandler(BaseHTTPRequestHandler):
             "auth_required": bool(self.ctx.get("token")),
             # V2.2: 最近 24 小时的失败/漏打，前端用红色横幅提示
             "alerts": self._alerts_payload(db),
+            # V2.4: 校时状态（偏移 / 来源 / 上次校准 / 偏差等级）
+            "time": {
+                "offset_ms": clock.get_offset_ms(),
+                "source": clock.get_source(),
+                "last_sync": clock.get_last_sync(),
+                "level": timesync.level(clock.get_offset_ms()),
+            },
         }
+
+    # ---------- V2.4 校时 ----------
+    def _time_rate_ok(self) -> bool:
+        ip = self._client_ip()
+        now = time.time()
+        with _time_rl_lock:
+            times = [t for t in _time_rl_map.get(ip, []) if now - t < TIME_SYNC_WINDOW]
+            if len(times) >= TIME_SYNC_MAX:
+                _time_rl_map[ip] = times
+                return False
+            times.append(now)
+            _time_rl_map[ip] = times
+        return True
+
+    def _time_payload(self) -> dict:
+        db = self.ctx["db"]
+        snap = clock.snapshot()
+        hist = db.get_time_sync_applied(50)
+        drift = timesync.estimate_drift(
+            [{"ts": r["ts"], "offset_ms": r["offset_ms"]} for r in hist])
+        recent = db.get_time_sync_history(10)
+        return {
+            "now_ms": clock.now_ms(),
+            "system_ms": clock.system_now_ms(),
+            "now": clock.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "offset_ms": snap["offset_ms"],
+            "source": snap["source"],
+            "last_sync": snap["last_sync"],
+            "level": timesync.level(snap["offset_ms"]),
+            "drift": drift,
+            "days_until_warn": timesync.days_until_warn(snap["offset_ms"], drift),
+            "can_set_system": power.is_admin(),
+            "w32time": power.w32time_status(),
+            "history": [{
+                "ts": r["ts"], "source": r["source"], "offset_ms": r["offset_ms"],
+                "rtt_ms": r["rtt_ms"], "samples": r["samples"],
+                "apply_mode": r["apply_mode"], "applied": bool(r["applied"]),
+                "note": r["note"] or "",
+            } for r in recent],
+        }
+
+    def _handle_time_sync(self, data: dict):
+        db = self.ctx["db"]
+        scheduler = self.ctx["scheduler"]
+        if not self._time_rate_ok():
+            return self._err(429, "校时请求过于频繁，请稍后再试")
+        try:
+            offset_ms = float(data.get("offset_ms", 0))
+        except (TypeError, ValueError):
+            return self._err(400, "offset_ms 无效")
+        if abs(offset_ms) > timesync.MAX_OFFSET_MS:
+            return self._err(400, "偏差超过 7 天，已拒绝；请检查设备时间或时区")
+        source = str(data.get("source") or "browser")[:20]
+        apply_mode = str(data.get("apply") or "app")
+        if apply_mode not in ("app", "system", "preview"):
+            return self._err(400, "apply 只能是 app / system / preview")
+        confirm = bool(data.get("confirm"))
+        lvl = timesync.level(offset_ms)
+        if lvl == "danger" and apply_mode != "preview" and not confirm:
+            return self._err(409, "偏差超过 5 分钟，需要二次确认（confirm=true）")
+        # 临界窗口保护：距下一任务 ≤5 秒时推迟应用，避免临界抖动
+        next_dt, _name = scheduler.get_next_info()
+        if apply_mode != "preview" and next_dt is not None:
+            remain = (next_dt - clock.now()).total_seconds()
+            if 0 <= remain <= timesync.CRITICAL_WINDOW_SEC:
+                return self._err(409, "距下一次打铃不足 5 秒，请稍后再试")
+        try:
+            rtt = float(data.get("rtt_ms") or 0)
+            samples = int(data.get("samples") or 0)
+            est_err = float(data.get("est_err_ms") or 0)
+        except (TypeError, ValueError):
+            rtt, samples, est_err = 0.0, 0, 0.0
+        ip = self._client_ip()
+
+        if apply_mode == "preview":
+            db.add_time_sync_log(source, offset_ms, rtt, samples, est_err,
+                                 "preview", 0, ip, "预览")
+            return self._ok(preview=True, offset_ms=offset_ms, level=lvl)
+
+        if apply_mode == "system":
+            target = datetime.datetime.now() + datetime.timedelta(milliseconds=offset_ms)
+            ok, msg = power.set_system_time(target)
+            db.add_time_sync_log(source, offset_ms, rtt, samples, est_err,
+                                 "system", 1 if ok else 0, ip, msg)
+            if not ok:
+                return self._err(403, msg + "；可改用「仅校准打铃」")
+            clock.reset()          # 系统时间已改，应用偏移归零
+            scheduler.reschedule()
+            self._changed()
+            return self._ok(offset_ms=0, apply="system", level=lvl,
+                            system_time=True, system_message=msg)
+
+        applied = clock.set_offset_ms(offset_ms, source)
+        db.add_time_sync_log(source, offset_ms, rtt, samples, est_err,
+                             "app", 1, ip, "")
+        scheduler.reschedule()
+        self._changed()
+        return self._ok(offset_ms=applied, apply="app", level=lvl)
 
     @staticmethod
     def _alerts_payload(db) -> list:
@@ -398,6 +511,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                 ps = [{"id": p["id"], "name": p["name"], "is_active": bool(p["is_active"])}
                       for p in self.ctx["db"].get_profiles()]
                 return self._ok(profiles=ps)
+            if path == "/api/time/status":
+                return self._ok(time=self._time_payload())
+            if path == "/api/time/history":
+                q = parse_qs(urlsplit(self.path).query)
+                try:
+                    limit = min(100, max(1, int((q.get("limit") or ["20"])[0])))
+                except ValueError:
+                    limit = 20
+                rows = self.ctx["db"].get_time_sync_history(limit)
+                return self._ok(history=[{
+                    "ts": r["ts"], "source": r["source"], "offset_ms": r["offset_ms"],
+                    "rtt_ms": r["rtt_ms"], "samples": r["samples"],
+                    "est_err_ms": r["est_err_ms"], "apply_mode": r["apply_mode"],
+                    "applied": bool(r["applied"]), "ip": r["ip"], "note": r["note"] or "",
+                } for r in rows])
             if path == "/api/logs":
                 q = parse_qs(urlsplit(self.path).query)
                 try:
@@ -432,6 +560,36 @@ class ApiHandler(BaseHTTPRequestHandler):
         player = self.ctx["player"]
         scheduler = self.ctx["scheduler"]
         try:
+            if path == "/api/time/probe":
+                return self._ok(
+                    server_ms=clock.system_now_ms(),
+                    app_ms=clock.now_ms(),
+                    offset_ms=clock.get_offset_ms(),
+                    server_iso=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    tz_offset_min=int(-time.timezone // 60),
+                )
+
+            if path == "/api/time/ntp":
+                if not self._time_rate_ok():
+                    return self._err(429, "校时请求过于频繁，请稍后再试")
+                cfg = str(load_settings().get("time_sync_ntp_server") or "").strip()
+                try:
+                    res = ntp.query_best([cfg] if cfg else None)
+                except Exception as e:
+                    return self._err(502, "NTP 查询失败（服务器可能无法出网）：%s" % e)
+                return self._ok(ntp=res)
+
+            if path == "/api/time/sync":
+                return self._handle_time_sync(data)
+
+            if path == "/api/time/revert":
+                clock.reset()
+                self.ctx["db"].add_time_sync_log("revert", 0, 0, 0, 0, "app", 1,
+                                                 self._client_ip(), "撤销校准")
+                scheduler.reschedule()
+                self._changed()
+                return self._ok(offset_ms=0)
+
             if path == "/api/schedules/create":
                 norm, err = validate_schedule(data)
                 if err:

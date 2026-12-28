@@ -35,16 +35,48 @@ def _migrate_v3_calendar(db):
     db.conn.commit()
 
 
+def _migrate_v4_time_sync(db):
+    """v4 = v2.4 校时审计表 + 已触发标记表（时间回拨防重）"""
+    c = db.conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS time_sync_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            source TEXT DEFAULT '',
+            offset_ms INTEGER DEFAULT 0,
+            rtt_ms REAL DEFAULT 0,
+            samples INTEGER DEFAULT 0,
+            est_err_ms REAL DEFAULT 0,
+            apply_mode TEXT DEFAULT 'app',
+            applied INTEGER DEFAULT 0,
+            ip TEXT DEFAULT '',
+            note TEXT DEFAULT ''
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_time_sync_log_ts ON time_sync_log(ts)")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS fired_marks (
+            task_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            time_str TEXT NOT NULL,
+            fired_at TEXT DEFAULT '',
+            PRIMARY KEY (task_id, day, time_str)
+        )
+    """)
+    db.conn.commit()
+
+
 # 迁移列表：只做加法（新增表/索引/列），永不删除或重命名既有列
 MIGRATIONS = [
     (1, _migrate_v1_baseline),
     (2, _migrate_v2_log_indexes),
     (3, _migrate_v3_calendar),
+    (4, _migrate_v4_time_sync),
 ]
 
 
 class Database:
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -309,6 +341,50 @@ class Database:
         return self.conn.execute(
             "SELECT * FROM logs WHERE status IN ('failed','missed') AND execute_time >= ? "
             "ORDER BY execute_time DESC LIMIT ?", (since, limit)).fetchall()
+
+    # ---- V2.4 校时 ----
+    def add_time_sync_log(self, source, offset_ms, rtt_ms=0.0, samples=0, est_err_ms=0.0,
+                          apply_mode="app", applied=1, ip="", note=""):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO time_sync_log (ts, source, offset_ms, rtt_ms, samples,"
+                " est_err_ms, apply_mode, applied, ip, note)"
+                " VALUES (datetime('now','localtime'),?,?,?,?,?,?,?,?,?)",
+                (source, int(round(float(offset_ms))), float(rtt_ms), int(samples),
+                 float(est_err_ms), apply_mode, 1 if applied else 0, ip or "", note or ""))
+            self.conn.commit()
+
+    def get_time_sync_history(self, limit=20):
+        return self.conn.execute(
+            "SELECT * FROM time_sync_log ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+
+    def get_time_sync_applied(self, limit=50):
+        """最近若干条"已应用"的校准（时间升序，用于估算漂移速率）"""
+        rows = self.conn.execute(
+            "SELECT * FROM time_sync_log WHERE applied=1 ORDER BY id DESC LIMIT ?",
+            (int(limit),)).fetchall()
+        return list(reversed(rows))
+
+    # ---- V2.4 已触发标记（时间回拨防重）----
+    def mark_fired(self, task_id, day, time_str):
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO fired_marks (task_id, day, time_str, fired_at)"
+                " VALUES (?,?,?,datetime('now','localtime'))",
+                (int(task_id), str(day), str(time_str)))
+            self.conn.commit()
+
+    def get_fired_marks(self, days=2):
+        """取最近 N 天的已触发标记集合 {(task_id, day, time_str)}"""
+        since = (datetime.date.today() - datetime.timedelta(days=int(days))).isoformat()
+        rows = self.conn.execute(
+            "SELECT task_id, day, time_str FROM fired_marks WHERE day >= ?", (since,)).fetchall()
+        return {(int(r["task_id"]), r["day"], r["time_str"]) for r in rows}
+
+    def clear_fired_before(self, day):
+        with self.lock:
+            self.conn.execute("DELETE FROM fired_marks WHERE day < ?", (str(day),))
+            self.conn.commit()
 
     def close(self):
         """关闭本线程与其他线程创建的所有连接"""

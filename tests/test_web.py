@@ -123,10 +123,10 @@ def test_profile_id_ignored():
 
 
 def test_token_header_only_and_rate_limited():
-    s = Server("secret123")
+    s = Server("test-token-abc123")
     try:
-        assert s.call("GET", "/api/status", headers={"X-Auth-Token": "secret123"})[0] == 200
-        assert s.call("GET", "/api/status?token=secret123")[0] == 401     # query 令牌失效
+        assert s.call("GET", "/api/status", headers={"X-Auth-Token": "test-token-abc123"})[0] == 200
+        assert s.call("GET", "/api/status?token=test-token-abc123")[0] == 401     # query 令牌失效
         codes = [s.call("GET", "/api/status", headers={"X-Auth-Token": "bad"})[0]
                  for _ in range(7)]
         assert codes[0] == 401 and codes[-1] == 429, codes

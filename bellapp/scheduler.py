@@ -10,6 +10,7 @@ from .util import _row_get
 from .settings import load_settings
 from .storage import Database
 from .player import AudioPlayer
+from . import clock
 
 logger = logging.getLogger("BellSystem.Scheduler")
 
@@ -35,6 +36,8 @@ class Scheduler:
         self._tolerance = 60
         # V2.2: 日历缓存（每回合刷新；{YYYY-MM-DD: {...}}）
         self._calendar = {}
+        # V2.4: 已触发标记（时间回拨后不重复打铃）
+        self._fired_marks = set()
 
     def add_listener(self, fn):
         self._listeners.append(fn)
@@ -140,16 +143,45 @@ class Scheduler:
 
         return datetime.datetime.combine(d, datetime.time(h, mi, sec))
 
+    def _load_fired(self):
+        try:
+            self._fired_marks = self.db.get_fired_marks()
+        except Exception:
+            self._fired_marks = set()
+
+    def _already_fired(self, s, t):
+        """(task_id, day, time_str) 是否已触发过（时间回拨时不重复打铃）"""
+        try:
+            tid = int(_row_get(s, "id", 0) or 0)
+            if not tid:
+                return False
+            key = (tid, t.date().isoformat(), "%02d:%02d:%02d" % (t.hour, t.minute, t.second))
+            return key in self._fired_marks
+        except Exception:
+            return False
+
+    def _mark_fired(self, task, planned):
+        try:
+            tid = int(_row_get(task, "id", 0) or 0)
+            if not tid:
+                return
+            key = (tid, planned.date().isoformat(), planned.strftime("%H:%M:%S"))
+            self._fired_marks.add(key)
+            self.db.mark_fired(tid, key[1], key[2])
+        except Exception as e:
+            logger.warning("记录已触发标记失败: %s", e)
+
     def get_today_plan(self) -> list:
         """今日剩余计划：[(datetime, 任务名, 任务id), ...]（供 GUI 预览，已排除放假与已过点）"""
-        now = datetime.datetime.now()
+        now = clock.now()
+        self._load_fired()
         cal = self.db.get_calendar()
         plan = []
         for s in self.db.get_schedules(self.db.get_active_profile_id()):
             if not s["enabled"]:
                 continue
             t = self._occurrence_on(s, now.date(), now, cal)
-            if t is not None and t > now:
+            if t is not None and t > now and not self._already_fired(s, t):
                 plan.append((t, s["name"], s["id"]))
         plan.sort(key=lambda x: x[0])
         return plan
@@ -179,7 +211,7 @@ class Scheduler:
                     if self._effective_weekday(d) is None:
                         continue
                     t = datetime.datetime.combine(d, datetime.time(h, m, sec))
-                    if t > now:
+                    if t > now and not self._already_fired(s, t):
                         candidates.append((t, s))
                         break
 
@@ -199,7 +231,7 @@ class Scheduler:
                     t = datetime.datetime.combine(d, datetime.time(h, m, sec))
                     if t <= now:
                         continue
-                    if eff in week_days:
+                    if eff in week_days and not self._already_fired(s, t):
                         candidates.append((t, s))
                         break
 
@@ -210,10 +242,14 @@ class Scheduler:
                 try:
                     t = datetime.datetime.strptime(s["date_str"], "%Y-%m-%d")
                     t = t.replace(hour=h, minute=m, second=sec, microsecond=0)
-                    if t > now and self._effective_weekday(t.date()) is not None:
+                    if (t > now and self._effective_weekday(t.date()) is not None
+                            and not self._already_fired(s, t)):
                         candidates.append((t, s))
                 except ValueError:
                     continue
+
+        # V2.4: 时间回拨后同一时刻会再次变成"未来"，用已触发标记挡住，避免重复打铃
+        candidates = [(t, s) for (t, s) in candidates if not self._already_fired(s, t)]
 
         if not candidates:
             return None, None
@@ -242,8 +278,9 @@ class Scheduler:
         self._resync.clear()
         self._tolerance = max(5, int(load_settings().get("missed_tolerance_sec", 60) or 60))
         self._calendar = self.db.get_calendar()
+        self._load_fired()
 
-        now = datetime.datetime.now()
+        now = clock.now()
         schedules = self.db.get_schedules(self.db.get_active_profile_id())
         next_time, next_task = self._calculate_next(now, schedules)
 
@@ -258,11 +295,11 @@ class Scheduler:
 
         last_check = time.monotonic()
         while self._running:
-            now = datetime.datetime.now()
+            now = clock.now()
             delta = (next_time - now).total_seconds()
 
             if delta <= 0:
-                self._handle_due(next_task, -delta)
+                self._handle_due(next_task, -delta, next_time)
                 return
 
             if self._resync.is_set():
@@ -290,7 +327,8 @@ class Scheduler:
     def _plan_changed(self, current_next) -> bool:
         """兜底重算：外部直接改库（未走 resync）时发现计划变化"""
         self._calendar = self.db.get_calendar()
-        now = datetime.datetime.now()
+        self._load_fired()
+        now = clock.now()
         schedules = self.db.get_schedules(self.db.get_active_profile_id())
         nt, task = self._calculate_next(now, schedules)
         if nt is None:
@@ -303,8 +341,14 @@ class Scheduler:
         # 只有"出现更早的任务"或"换成了另一个任务"才重排，避免同任务顺延被误判
         return nt < current_next - datetime.timedelta(seconds=1) or task_id != current_id
 
-    def _handle_due(self, task, late_seconds: float):
-        """到点处理：暂停 → 记 paused；超出容差 → 记 missed；否则执行"""
+    def _handle_due(self, task, late_seconds: float, planned=None):
+        """到点处理：暂停 → 记 paused；超出容差 → 记 missed；否则执行
+
+        V2.4: 无论哪种结果都记一条"已触发标记"，这样把时间往回拨时不会重复打铃。
+        """
+        if planned is None:
+            planned = clock.now() - datetime.timedelta(seconds=float(late_seconds))
+        self._mark_fired(task, planned)
         if self._pause:
             self._record_skip(task, "paused", "暂停期间到点，已跳过（恢复后不补打）")
             return

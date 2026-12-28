@@ -73,12 +73,21 @@ details summary{cursor:pointer;font-size:15px;font-weight:700}
 .alertbar{background:#fdecea;border:1px solid #f5b5ae;color:#8c1d13;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px;line-height:1.6}
 .alertbar b{font-weight:700}
 .secwarn{background:#fff4e5;border:1px solid #ffcc80;color:#8a5300;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px;line-height:1.5}
+.tbtn{background:rgba(255,255,255,.18);color:#fff;border:1px solid rgba(255,255,255,.55);border-radius:6px;padding:5px 10px;font-size:13px}
+.timebadge{background:rgba(255,255,255,.28);color:#fff;border-radius:10px;padding:2px 8px;font-size:12px;cursor:pointer;white-space:nowrap}
+.tgrid{display:grid;grid-template-columns:92px 1fr;gap:6px 10px;font-size:14px;margin-bottom:12px}
+.tgrid .k{color:var(--sub)}
+.tgrid .tdiff{font-weight:700;color:var(--accent)}
+.tgrid .tdiff.warn{color:#e67e22}
+.tgrid .tdiff.danger{color:var(--bad)}
 .toast{position:fixed;top:60px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.75);color:#fff;padding:8px 18px;border-radius:20px;font-size:13px;z-index:30;display:none;max-width:80vw}
 </style>
 </head>
 <body>
 <header>
   <h1>🔔 打铃远程控制</h1>
+  <span id="timeBadge" class="timebadge" style="display:none" onclick="openTimeSync()"></span>
+  <button class="tbtn" onclick="openTimeSync()">⏱ 校时</button>
   <select id="profileSel" onchange="switchProfile(this.value)"></select>
 </header>
 <main>
@@ -109,6 +118,35 @@ details summary{cursor:pointer;font-size:15px;font-weight:700}
 </main>
 <div id="conn">连接中…</div>
 <div class="toast" id="toast"></div>
+
+<div class="modal" id="timeModal">
+  <div class="sheet">
+    <h3>⏱ 时间校准</h3>
+    <div class="tgrid">
+      <div class="k">服务器时间</div><div id="tServer">--</div>
+      <div class="k">你的设备时间</div><div id="tClient">--</div>
+      <div class="k">偏差</div><div id="tDiff" class="tdiff">--</div>
+      <div class="k">采样</div><div id="tSample">--</div>
+      <div class="k">上次校准</div><div id="tLast">--</div>
+      <div class="k">漂移</div><div id="tDrift">--</div>
+    </div>
+    <div class="field"><label>手动指定时间（可选，服务器本地时间）</label>
+      <input type="datetime-local" id="tManual" step="1">
+    </div>
+    <div class="field"><label style="display:flex;align-items:center;gap:8px;color:var(--txt);font-size:14px">
+      <input type="checkbox" id="tSystem" style="width:18px;height:18px"> 同时修改服务器系统时间（需要管理员权限）</label></div>
+    <div class="sheetbtns">
+      <button onclick="closeTimeModal()">取消</button>
+      <button onclick="ntpCheck()">用 NTP 校验</button>
+      <button class="primary" onclick="applyTime()">应用校准</button>
+    </div>
+    <div class="sheetbtns">
+      <button onclick="resampleTime()">🔄 重新采样</button>
+      <button onclick="applyManual()">按手动时间计算</button>
+    </div>
+    <div class="subline" id="tHint" style="text-align:left;margin-top:8px"></div>
+  </div>
+</div>
 
 <div class="modal" id="modal">
   <div class="sheet">
@@ -219,6 +257,16 @@ function pollStatus(){
     var warn = $('secWarn');
     if (warn) warn.style.display = (s.auth_required === false) ? 'block' : 'none';
     renderAlerts(s.alerts);
+    var tb = $('timeBadge');
+    if (tb) {
+      var t = s.time || {};
+      if (t.offset_ms) {
+        tb.textContent = '⏱ ' + (t.offset_ms > 0 ? '+' : '') + (t.offset_ms / 1000).toFixed(1) + 's';
+        tb.style.display = 'inline-block';
+      } else {
+        tb.style.display = 'none';
+      }
+    }
   }).catch(function(){});
 }
 
@@ -234,6 +282,120 @@ function renderNext(){
   var m = Math.floor(left % 3600 / 60);
   var sec = left % 60;
   $('nextDist').textContent = '距离 ' + (h > 0 ? h + ' 时 ' : '') + m + ' 分 ' + sec + ' 秒';
+}
+
+// ---------- V2.4 校时 ----------
+var TIME = {offset_ms: 0, samples: 0, rtt_ms: 0, err_ms: 0, source: 'browser', server_ms: 0};
+
+function fmtSec(ms){ return (ms / 1000).toFixed(3); }
+
+function fmtLocal(ms){
+  var d = new Date(ms);
+  function p(n){ return (n < 10 ? '0' : '') + n; }
+  return d.getFullYear() + '-' + p(d.getMonth()+1) + '-' + p(d.getDate()) + ' ' +
+         p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function openTimeSync(){
+  $('timeModal').classList.add('show');
+  $('tManual').value = '';
+  $('tHint').textContent = '';
+  $('tSystem').checked = false;
+  resampleTime();
+}
+function closeTimeModal(){ $('timeModal').classList.remove('show'); }
+
+function probeOnce(){
+  var t0 = Date.now();
+  return api('/api/time/probe', {method:'POST', body: JSON.stringify({client_ms: t0})})
+    .then(function(j){
+      var t2 = Date.now();
+      return {offset_ms: j.server_ms - (t0 + t2) / 2, rtt_ms: t2 - t0, server_ms: j.server_ms};
+    });
+}
+
+function resampleTime(){
+  $('tHint').textContent = '采样中…（5 次）';
+  var list = [];
+  function step(i){
+    if (i >= 5) return Promise.resolve(list);
+    return probeOnce().then(function(r){ list.push(r); return step(i + 1); });
+  }
+  step(0).then(function(list){
+    var sorted = list.slice().sort(function(a,b){ return a.rtt_ms - b.rtt_ms; });
+    var kept = sorted.length > 3 ? sorted.slice(0, sorted.length - 2) : sorted;
+    var offs = kept.map(function(x){ return x.offset_ms; }).sort(function(a,b){ return a - b; });
+    var rtts = kept.map(function(x){ return x.rtt_ms; }).sort(function(a,b){ return a - b; });
+    var mid = Math.floor(offs.length / 2);
+    var off = offs.length % 2 ? offs[mid] : (offs[mid-1] + offs[mid]) / 2;
+    TIME.offset_ms = off;
+    TIME.samples = list.length;
+    TIME.rtt_ms = rtts[mid];
+    TIME.err_ms = Math.max(0.5, (offs[offs.length-1] - offs[0]) / 2, rtts[0] / 2);
+    TIME.source = 'browser';
+    TIME.server_ms = list[list.length-1].server_ms;
+    renderTime();
+  }).catch(function(e){ $('tHint').textContent = '采样失败：' + e.message; });
+}
+
+function renderTime(){
+  var off = TIME.offset_ms;
+  $('tServer').textContent = fmtLocal(TIME.server_ms || (Date.now() + off));
+  $('tClient').textContent = fmtLocal(Date.now());
+  var d = $('tDiff');
+  d.textContent = (off >= 0 ? '+' : '') + fmtSec(off) + ' 秒（服务器' +
+                  (off >= 0 ? '快' : '慢') + ' ' + Math.abs(off / 1000).toFixed(2) + ' 秒）';
+  d.className = 'tdiff' + (Math.abs(off) >= 300000 ? ' danger' : (Math.abs(off) >= 60000 ? ' warn' : ''));
+  $('tSample').textContent = TIME.samples + ' 次采样 · RTT ' + TIME.rtt_ms.toFixed(1) +
+                             ' ms · 估计误差 ±' + TIME.err_ms.toFixed(1) + ' ms';
+  $('tHint').textContent = (TIME.source === 'ntp' ? '来源：NTP' :
+                            (TIME.source === 'manual' ? '来源：手动指定' : '来源：你的设备时间'));
+}
+
+function ntpCheck(){
+  $('tHint').textContent = '正在查询 NTP…';
+  api('/api/time/ntp', {method:'POST', body:'{}'}).then(function(j){
+    var n = j.ntp;
+    TIME.offset_ms = n.offset_ms; TIME.source = 'ntp';
+    TIME.rtt_ms = n.rtt_ms; TIME.err_ms = n.rtt_ms / 2; TIME.samples = 1;
+    TIME.server_ms = Date.now() + n.offset_ms;
+    renderTime();
+    $('tHint').textContent = 'NTP ' + n.server + '：偏差 ' + fmtSec(n.offset_ms) +
+                             ' 秒，RTT ' + n.rtt_ms.toFixed(1) + ' ms（stratum ' + n.stratum + '）';
+  }).catch(function(e){ $('tHint').textContent = e.message; });
+}
+
+function applyManual(){
+  var v = $('tManual').value;
+  if (!v) { toast('请先选择手动时间'); return; }
+  var target = new Date(v).getTime();
+  if (isNaN(target)) { toast('时间格式不对'); return; }
+  api('/api/time/probe', {method:'POST', body:'{}'}).then(function(j){
+    TIME.offset_ms = target - j.server_ms;
+    TIME.source = 'manual'; TIME.samples = 1; TIME.rtt_ms = 0; TIME.err_ms = 0;
+    TIME.server_ms = j.server_ms;
+    renderTime();
+    $('tHint').textContent = '已按手动时间算出偏差，点「应用校准」生效';
+  });
+}
+
+function applyTime(){
+  if (!TIME.samples) { toast('请先采样'); return; }
+  var useSystem = $('tSystem').checked;
+  if (Math.abs(TIME.offset_ms) >= 300000 &&
+      !confirm('偏差超过 5 分钟，确定要校准吗？请先确认你的设备时间是否正确。')) return;
+  var body = {
+    offset_ms: TIME.offset_ms, source: TIME.source,
+    apply: useSystem ? 'system' : 'app',
+    rtt_ms: TIME.rtt_ms, samples: TIME.samples, est_err_ms: TIME.err_ms,
+    confirm: true
+  };
+  api('/api/time/sync', {method:'POST', body: JSON.stringify(body)})
+    .then(function(j){
+      toast('已校准 ' + fmtSec(TIME.offset_ms) + ' 秒' + (useSystem ? '（含系统时间）' : '（仅影响打铃）'));
+      closeTimeModal();
+      pollStatus();
+    }).catch(function(e){ $('tHint').textContent = e.message; });
 }
 
 // ---------- 失败/漏打告警 ----------

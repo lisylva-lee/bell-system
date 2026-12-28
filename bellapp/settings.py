@@ -17,6 +17,11 @@ DEFAULT_SETTINGS = {
     "web_token": "",
     # V2.1 调度容错：到点后多久之内仍算"准点"，超出即记为漏打（不再补打）
     "missed_tolerance_sec": 60,
+    # V2.4 校时：应用时钟偏移（毫秒，默认 0 = 不偏移）
+    "time_offset_ms": 0,
+    "time_sync_source": "system",
+    "time_sync_last_at": "",
+    "time_sync_ntp_server": "",
 }
 
 

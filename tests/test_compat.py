@@ -18,6 +18,7 @@ STDLIB_ALLOWED = {
     "logging", "pathlib", "typing", "tempfile", "shutil", "traceback", "importlib",
     "ast", "http", "urllib", "tkinter", "winreg", "webbrowser", "string", "math",
     "collections", "functools", "itertools", "random", "glob", "contextlib",
+    "struct", "wintypes",
 }
 FORBIDDEN_SYNTAX = ("match ", "| None", "removeprefix", "removesuffix",
                     "zoneinfo", "graphlib", "str | int")

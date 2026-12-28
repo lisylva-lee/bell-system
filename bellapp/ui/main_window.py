@@ -20,6 +20,7 @@ except ImportError:
 
 from ..paths import APP_DIR
 from ..settings import load_settings
+from .. import clock
 from ..util import _row_get
 from ..storage import Database
 from ..player import AudioPlayer
@@ -103,6 +104,13 @@ class BellApp:
                                    font=("微软雅黑", 9), cursor="hand2")
         self._web_label.pack(side=tk.RIGHT, padx=10, pady=3)
         self._web_label.bind("<Button-1>", lambda e: self._open_web_ui())
+
+        # V2.4: 左侧显示校时状态（点击可撤销）
+        self._time_label = tk.Label(status_bar, text="", bg="#e8eaed", fg="#0b7a3b",
+                                    font=("微软雅黑", 9), cursor="hand2")
+        self._time_label.pack(side=tk.LEFT, padx=10, pady=3)
+        self._time_label.bind("<Button-1>", lambda e: self._revert_time())
+        self._time_text = ""
 
         tk.Label(header, text="🔔 智能打铃系统", font=("微软雅黑", 16, "bold"),
                  bg=self.accent_color, fg="white").pack(side=tk.LEFT, padx=15, pady=8)
@@ -318,8 +326,8 @@ class BellApp:
                     self._after_task_change()
 
     def _update_clock(self):
-        """更新时钟显示"""
-        now = datetime.datetime.now()
+        """更新时钟显示（V2.4：使用应用时钟，校时后界面与打铃一致）"""
+        now = clock.now()
         self._clock_label.config(text=now.strftime("%H:%M:%S"))
 
         # 用定时引擎保存的真实下一次时间计算（不再假设当天/明天）
@@ -353,6 +361,19 @@ class BellApp:
             self._next_time_label.config(text="--:--:--")
             self._next_date_label.config(text="")
             self._next_dist_label.config(text="暂无任务")
+
+        # V2.4: 状态栏显示校时状态（偏移非 0 时才显示）
+        snap = clock.snapshot()
+        text = ""
+        if snap["offset_ms"]:
+            text = "⏱ 已校准 %+d 秒（%s，%s）· 点击撤销" % (
+                int(round(snap["offset_ms"] / 1000.0)), snap["source"], snap["last_sync"])
+        if text != self._time_text:
+            self._time_text = text
+            try:
+                self._time_label.config(text=text)
+            except Exception:
+                pass
 
         # V2.2: 每 30 秒刷新一次今日剩余计划
         self._tick = (self._tick + 1) % 30
@@ -417,6 +438,25 @@ class BellApp:
             self._today_label.config(text="今日剩余 %d 次：%s%s" % (len(plan), "、".join(items), more))
         except Exception:
             pass
+
+    def _revert_time(self):
+        """点击状态栏的校准标记 → 撤销校时（恢复系统时间）"""
+        snap = clock.snapshot()
+        if not snap["offset_ms"]:
+            return
+        if not messagebox.askyesno(
+                "撤销校时",
+                "当前已校准 %+d 秒（%s）。\n确定撤销并恢复使用系统时间吗？" % (
+                    int(round(snap["offset_ms"] / 1000.0)), snap["source"]),
+                parent=self.root):
+            return
+        clock.reset()
+        try:
+            self.db.add_time_sync_log("revert", 0, 0, 0, 0, "app", 1, "gui", "界面撤销校准")
+        except Exception:
+            pass
+        self.scheduler.reschedule()
+        self._after_task_change()
 
     def _notify_tray(self, title, message):
         """托盘气泡告警（无托盘则退化为写日志）"""
